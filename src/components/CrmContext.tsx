@@ -20,7 +20,6 @@ import {
   purgeAllCrmCollections,
   removeEntity,
   resolveProvisionedEmployee,
-  seedDemoWorkspace,
   type SyncMode,
   updateEntity,
 } from "@/lib/firestore-service";
@@ -69,7 +68,6 @@ interface CrmContextValue {
   sendEmployeePasswordReset: (email: string) => Promise<void>;
   provisionEmployeeLogin: (employeeId: string, password: string) => Promise<void>;
   purgeWorkspace: () => Promise<void>;
-  seedDemoData: () => Promise<void>;
   updateMyProfile: (
     patch: Pick<
       Employee,
@@ -282,12 +280,6 @@ export function CrmProvider({ children }: { children: React.ReactNode }) {
     await purgeAllCrmCollections();
     await refresh(user);
     showToast("Workspace data cleared", "info");
-  };
-
-  const seedDemoData = async () => {
-    await seedDemoWorkspace(syncMode, store?.employees ?? [], actorName);
-    await refresh(user);
-    showToast("Sample B2B demo dataset loaded");
   };
 
   const updateMyProfile = async (
@@ -854,7 +846,6 @@ export function CrmProvider({ children }: { children: React.ReactNode }) {
         sendEmployeePasswordReset,
         provisionEmployeeLogin,
         purgeWorkspace,
-        seedDemoData,
         updateMyProfile,
         createClient,
         updateClient,

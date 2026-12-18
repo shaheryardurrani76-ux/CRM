@@ -1160,7 +1160,7 @@ export function ClientsView() {
               <input
                 required
                 className={inputCls}
-                placeholder="e.g., Northstar Logistics Group"
+                placeholder="e.g., Acme Corporation"
                 value={form.company_name}
                 onChange={(e) => setForm({ ...form, company_name: e.target.value })}
               />
@@ -1169,7 +1169,7 @@ export function ClientsView() {
               <input
                 required
                 className={inputCls}
-                placeholder="e.g., Tariq Mahmood"
+                placeholder="e.g., Primary Contact Name"
                 value={form.contact_name}
                 onChange={(e) => setForm({ ...form, contact_name: e.target.value })}
               />

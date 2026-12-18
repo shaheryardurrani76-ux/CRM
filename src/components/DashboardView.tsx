@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React from "react";
 import Link from "next/link";
 import {
   Activity as ActivityIcon,
@@ -14,18 +14,16 @@ import {
   FolderKanban,
   Layers,
   Receipt,
-  Sparkles,
   StickyNote,
   Wallet,
   X,
 } from "lucide-react";
-import { Badge, Button, Card } from "./ui";
+import { Badge, Card } from "./ui";
 import { formatMoney, formatRelativeTime, formatShortDate } from "@/lib/format";
 import { useCrm } from "./CrmContext";
 
 export function DashboardView() {
-  const { dashboard, reviewLeave, seedDemoData } = useCrm();
-  const [seeding, setSeeding] = useState(false);
+  const { dashboard, reviewLeave } = useCrm();
 
   if (!dashboard) {
     return (
@@ -39,11 +37,6 @@ export function DashboardView() {
 
   const { kpis } = dashboard;
   const maxStageUsd = Math.max(...dashboard.pipelineByStage.map((s) => s.usdValue), 1);
-  const isFreshWorkspace =
-    kpis.activeClients === 0 &&
-    kpis.prospectsCount === 0 &&
-    kpis.openDealsCount === 0 &&
-    kpis.activeProjectsCount === 0;
 
   return (
     <div className="space-y-8">
@@ -65,21 +58,6 @@ export function DashboardView() {
           </p>
         </div>
         <div className="flex flex-wrap gap-2.5">
-          {isFreshWorkspace && (
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={seeding}
-              onClick={async () => {
-                setSeeding(true);
-                await seedDemoData();
-                setSeeding(false);
-              }}
-            >
-              <Sparkles className="h-3.5 w-3.5 text-[#4f46e5]" />
-              {seeding ? "Loading..." : "Load Sample Demo Data"}
-            </Button>
-          )}
           <Link
             href="/clients"
             className="inline-flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-2.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"

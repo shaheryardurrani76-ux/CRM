@@ -10,7 +10,7 @@ import {
   writeBatch,
 } from "firebase/firestore";
 import { db } from "./firebase";
-import { addDaysISO, isPastDue, todayISO, toUSD } from "./format";
+import { isPastDue, todayISO, toUSD } from "./format";
 import type {
   Activity,
   Client,
@@ -402,6 +402,92 @@ async function readCollection<T>(key: CollectionKey): Promise<T[]> {
   );
 }
 
+function isDemoActivity(act: Activity): boolean {
+  return (
+    act.id.startsWith("demo_") ||
+    act.entity_id === "demo" ||
+    (typeof act.entity_id === "string" && act.entity_id.startsWith("demo_")) ||
+    act.action === "seeded"
+  );
+}
+
+async function deleteFirestoreRefsInChunks(
+  refs: Array<ReturnType<typeof doc>>
+): Promise<number> {
+  const CHUNK_SIZE = 450;
+  let deleted = 0;
+  for (let i = 0; i < refs.length; i += CHUNK_SIZE) {
+    const chunk = refs.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    chunk.forEach((ref) => {
+      batch.delete(ref);
+      deleted += 1;
+    });
+    await batch.commit();
+  }
+  return deleted;
+}
+
+/**
+ * Automatically strips and permanently deletes any legacy seeded demo records
+ * (IDs prefixed with `demo_` and their related demo activities) from Firestore
+ * and local browser cache, while preserving all real user and team data.
+ */
+async function stripAndPurgeDemoRecords(
+  raw: CrmStore,
+  purgeRemote: boolean
+): Promise<{ cleaned: CrmStore; removedCount: number }> {
+  const refsToDelete: Array<ReturnType<typeof doc>> = [];
+  let removedCount = 0;
+
+  const filterList = <T extends { id: string }>(
+    key: CollectionKey,
+    items: T[],
+    predicate: (item: T) => boolean = (item) => item.id.startsWith("demo_")
+  ): T[] => {
+    const kept: T[] = [];
+    for (const item of items) {
+      if (predicate(item)) {
+        removedCount += 1;
+        if (purgeRemote) {
+          refsToDelete.push(doc(db, COLLECTIONS[key], item.id));
+        }
+      } else {
+        kept.push(item);
+      }
+    }
+    return kept;
+  };
+
+  const cleaned: CrmStore = {
+    employees: filterList("employees", raw.employees),
+    clients: filterList("clients", raw.clients),
+    deals: filterList("deals", raw.deals),
+    projects: filterList("projects", raw.projects),
+    tasks: filterList("tasks", raw.tasks),
+    timeLogs: filterList("timeLogs", raw.timeLogs),
+    leaves: filterList("leaves", raw.leaves),
+    invoices: filterList("invoices", raw.invoices),
+    events: filterList("events", raw.events),
+    expenses: filterList("expenses", raw.expenses),
+    investments: filterList("investments", raw.investments),
+    assets: filterList("assets", raw.assets),
+    notes: filterList("notes", raw.notes),
+    interactions: filterList("interactions", raw.interactions),
+    activities: filterList("activities", raw.activities, isDemoActivity),
+  };
+
+  if (purgeRemote && refsToDelete.length > 0) {
+    try {
+      await deleteFirestoreRefsInChunks(refsToDelete);
+    } catch {
+      // Ignore if current user lacks delete permissions; items remain filtered out
+    }
+  }
+
+  return { cleaned, removedCount };
+}
+
 export async function loadCrmStore(): Promise<{
   store: CrmStore;
   mode: SyncMode;
@@ -459,13 +545,18 @@ export async function loadCrmStore(): Promise<{
       interactions,
       activities,
     };
-    writeLocalFallback(raw);
-    return { store: enrichStore(raw), mode: "firebase-live" };
+    const { cleaned } = await stripAndPurgeDemoRecords(raw, true);
+    writeLocalFallback(cleaned);
+    return { store: enrichStore(cleaned), mode: "firebase-live" };
   } catch (err) {
     const message = err instanceof Error ? err.message : "Unable to reach Firestore";
     const fallback = readLocalFallback();
+    const { cleaned, removedCount } = await stripAndPurgeDemoRecords(fallback, false);
+    if (removedCount > 0) {
+      writeLocalFallback(cleaned);
+    }
     return {
-      store: enrichStore(fallback),
+      store: enrichStore(cleaned),
       mode: "local-fallback",
       error: message,
     };
@@ -549,584 +640,19 @@ export async function resolveProvisionedEmployee(
 }
 
 export async function purgeAllCrmCollections(): Promise<number> {
-  let deleted = 0;
-  for (const colName of Object.values(COLLECTIONS)) {
+  const refs: Array<ReturnType<typeof doc>> = [];
+  for (const [key, colName] of Object.entries(COLLECTIONS)) {
+    // Preserve employee login profiles so team members keep portal access
+    if (key === "employees") continue;
     const snap = await getDocs(collection(db, colName));
-    if (snap.empty) continue;
-    const batch = writeBatch(db);
-    snap.docs.forEach((d) => {
-      batch.delete(d.ref);
-      deleted += 1;
-    });
-    await batch.commit();
+    snap.docs.forEach((d) => refs.push(d.ref));
   }
+  const deleted = await deleteFirestoreRefsInChunks(refs);
   if (typeof window !== "undefined") {
-    window.localStorage.removeItem(LOCAL_STORAGE_KEY);
+    const local = readLocalFallback();
+    writeLocalFallback({ ...structuredClone(EMPTY_STORE), employees: local.employees });
   }
   return deleted;
-}
-
-/**
- * Populates realistic B2B demo data ONLY when explicitly triggered by an Admin
- * (for product demos and client pitches). Existing employee login accounts are preserved.
- */
-export async function seedDemoWorkspace(
-  mode: SyncMode,
-  existingEmployees: Employee[],
-  actorName: string
-): Promise<void> {
-  const now = new Date().toISOString();
-  const leadId = existingEmployees[0]?.id ?? null;
-
-  const sampleClients: Client[] = [
-    {
-      id: "demo_cli_1",
-      company_name: "Northstar Logistics Group",
-      contact_name: "Tariq Mahmood",
-      email: "tariq@northstarlogistics.ae",
-      phone: "+971 50 482 1190",
-      website: "https://northstarlogistics.ae",
-      country: "UAE",
-      city: "Dubai",
-      industry: "Supply Chain & Freight",
-      tier: "Enterprise",
-      status: "Active",
-      currency: "AED",
-      lead_source: "Referral",
-      follow_up_date: addDaysISO(3),
-      contacts: [
-        {
-          id: "cnt_1",
-          name: "Tariq Mahmood",
-          role: "VP of Operations",
-          email: "tariq@northstarlogistics.ae",
-          phone: "+971 50 482 1190",
-          is_primary: true,
-        },
-        {
-          id: "cnt_2",
-          name: "Nadia Al-Mansoor",
-          role: "Finance Controller",
-          email: "accounts@northstarlogistics.ae",
-          phone: "+971 50 482 1199",
-        },
-      ],
-      notes: "Multi-warehouse ERP integration + fleet dispatch portal.",
-      created_at: now,
-    },
-    {
-      id: "demo_cli_2",
-      company_name: "Oakridge Health Clinics",
-      contact_name: "Dr. Sarah Jenkins",
-      email: "s.jenkins@oakridgehealth.co.uk",
-      phone: "+44 20 7946 0192",
-      website: "https://oakridgehealth.co.uk",
-      country: "United Kingdom",
-      city: "London",
-      industry: "Healthcare",
-      tier: "Retainer",
-      status: "Active",
-      currency: "GBP",
-      lead_source: "LinkedIn",
-      follow_up_date: addDaysISO(5),
-      notes: "Patient booking platform & technical SEO growth retainer.",
-      created_at: now,
-    },
-    {
-      id: "demo_cli_3",
-      company_name: "Apex Retail Holdings",
-      contact_name: "Bilal Qureshi",
-      email: "bilal@apexretail.pk",
-      phone: "+92 300 821 4410",
-      website: "https://apexretail.pk",
-      country: "Pakistan",
-      city: "Karachi",
-      industry: "Retail & E-Commerce",
-      tier: "Growth",
-      status: "Active",
-      currency: "PKR",
-      lead_source: "Inbound Web",
-      follow_up_date: addDaysISO(2),
-      notes: "12-branch POS + centralized inventory dashboard.",
-      created_at: now,
-    },
-    {
-      id: "demo_cli_4",
-      company_name: "Veloce SaaS Labs",
-      contact_name: "Marcus Vance",
-      email: "marcus@velocesaas.io",
-      phone: "+1 415 890 2311",
-      website: "https://velocesaas.io",
-      country: "United States",
-      city: "Austin",
-      industry: "B2B Software",
-      tier: "Growth",
-      status: "Prospect",
-      currency: "USD",
-      lead_source: "Upwork / Clutch",
-      follow_up_date: addDaysISO(1),
-      notes: "Evaluating full-stack engineering squad for Q1 product launch.",
-      created_at: now,
-    },
-  ];
-
-  const sampleDeals: Deal[] = [
-    {
-      id: "demo_deal_1",
-      title: "Fleet Dispatch & Warehouse ERP Phase 2",
-      client_id: "demo_cli_1",
-      service_line: "Custom ERP & POS",
-      stage: "Negotiation",
-      value: 68000,
-      currency: "AED",
-      probability: 80,
-      owner_id: leadId,
-      expected_close_date: addDaysISO(7),
-      next_action: "Finalize SLA milestones & sign statement of work",
-      next_action_date: addDaysISO(2),
-      lead_source: "Referral",
-      notes: "Technical architecture approved by client CTO.",
-      created_at: now,
-    },
-    {
-      id: "demo_deal_2",
-      title: "SaaS Marketing Site & Analytics Funnel",
-      client_id: "demo_cli_4",
-      service_line: "Web & App Development",
-      stage: "Proposal Sent",
-      value: 14500,
-      currency: "USD",
-      probability: 65,
-      owner_id: leadId,
-      expected_close_date: addDaysISO(14),
-      next_action: "Walk through interactive Figma prototype on Thursday call",
-      next_action_date: addDaysISO(3),
-      lead_source: "Upwork / Clutch",
-      notes: "Includes Next.js rebuild and HubSpot lead routing.",
-      created_at: now,
-    },
-    {
-      id: "demo_deal_3",
-      title: "UK Multi-Clinic SEO & Paid Acquisition",
-      client_id: "demo_cli_2",
-      service_line: "SEO & Search Optimization",
-      stage: "Won",
-      value: 4200,
-      currency: "GBP",
-      probability: 100,
-      owner_id: leadId,
-      expected_close_date: addDaysISO(-5),
-      next_action: "Kickoff technical audit",
-      lead_source: "LinkedIn",
-      project_id: "demo_proj_2",
-      notes: "6-month recurring retainer signed.",
-      created_at: now,
-    },
-    {
-      id: "demo_deal_4",
-      title: "Omnichannel Loyalty Mobile App",
-      client_id: "demo_cli_3",
-      service_line: "Web & App Development",
-      stage: "Qualified",
-      value: 2400000,
-      currency: "PKR",
-      probability: 45,
-      owner_id: leadId,
-      expected_close_date: addDaysISO(25),
-      next_action: "Scope discovery workshop with retail ops team",
-      next_action_date: addDaysISO(4),
-      lead_source: "Inbound Web",
-      notes: "Integrates directly with existing Apex POS API.",
-      created_at: now,
-    },
-    {
-      id: "demo_deal_5",
-      title: "Q1 Performance Ad Creative Retainer",
-      client_id: "demo_cli_4",
-      service_line: "Digital Marketing",
-      stage: "Lead",
-      value: 4500,
-      currency: "USD",
-      probability: 20,
-      owner_id: leadId,
-      expected_close_date: addDaysISO(30),
-      next_action: "Send introductory capability deck",
-      next_action_date: addDaysISO(1),
-      lead_source: "Outbound",
-      notes: "Inbound inquiry from founder newsletter.",
-      created_at: now,
-    },
-  ];
-
-  const sampleProjects: Project[] = [
-    {
-      id: "demo_proj_1",
-      name: "Northstar Warehouse Inventory Portal",
-      client_id: "demo_cli_1",
-      service_line: "Custom ERP & POS",
-      status: "In Progress",
-      health: "On Track",
-      lead_id: leadId,
-      budget: 52000,
-      currency: "AED",
-      progress: 68,
-      start_date: addDaysISO(-30),
-      due_date: addDaysISO(18),
-      repo_url: "https://github.com/solvane/northstar-erp",
-      live_url: "https://staging.northstarlogistics.ae",
-      description: "Real-time barcode inventory sync, manifest tracking, and automated invoicing.",
-      created_at: now,
-    },
-    {
-      id: "demo_proj_2",
-      name: "Oakridge Search & Booking Revamp",
-      client_id: "demo_cli_2",
-      service_line: "SEO & Search Optimization",
-      status: "QA & Review",
-      health: "On Track",
-      lead_id: leadId,
-      budget: 4200,
-      currency: "GBP",
-      progress: 85,
-      start_date: addDaysISO(-20),
-      due_date: addDaysISO(6),
-      repo_url: "",
-      live_url: "https://oakridgehealth.co.uk",
-      description: "Core Web Vitals optimization, schema markup, and clinic landing pages.",
-      created_at: now,
-    },
-    {
-      id: "demo_proj_3",
-      name: "Apex Retail Multi-Branch POS",
-      client_id: "demo_cli_3",
-      service_line: "Custom ERP & POS",
-      status: "In Progress",
-      health: "At Risk",
-      lead_id: leadId,
-      budget: 1850000,
-      currency: "PKR",
-      progress: 42,
-      start_date: addDaysISO(-15),
-      due_date: addDaysISO(12),
-      repo_url: "",
-      live_url: "",
-      description: "Offline-capable POS terminals synced to cloud ledger across 12 retail stores.",
-      created_at: now,
-    },
-  ];
-
-  const sampleTasks: ProjectTask[] = [
-    {
-      id: "demo_task_1",
-      project_id: "demo_proj_1",
-      title: "Implement multi-warehouse stock transfer API",
-      assignee_id: leadId,
-      status: "In Progress",
-      priority: "High",
-      due_date: addDaysISO(4),
-      estimated_hours: 12,
-      created_at: now,
-    },
-    {
-      id: "demo_task_2",
-      project_id: "demo_proj_2",
-      title: "Deploy technical schema & local clinic sitemaps",
-      assignee_id: leadId,
-      status: "Review",
-      priority: "Medium",
-      due_date: addDaysISO(2),
-      estimated_hours: 6,
-      created_at: now,
-    },
-    {
-      id: "demo_task_3",
-      project_id: "demo_proj_3",
-      title: "Resolve thermal receipt printer ESC/POS driver latency",
-      assignee_id: leadId,
-      status: "Todo",
-      priority: "Urgent",
-      due_date: addDaysISO(-1),
-      estimated_hours: 8,
-      created_at: now,
-    },
-  ];
-
-  const sampleInvoices: Invoice[] = [
-    {
-      id: "demo_inv_1",
-      invoice_number: "INV-2026-101",
-      client_id: "demo_cli_1",
-      project_id: "demo_proj_1",
-      amount: 26000,
-      currency: "AED",
-      status: "Paid",
-      issue_date: addDaysISO(-25),
-      due_date: addDaysISO(-10),
-      paid_date: addDaysISO(-12),
-      payment_terms: "Net 15",
-      tax_rate: 0,
-      line_items: [
-        {
-          id: "li_1",
-          description: "ERP Core Architecture & Inventory Module (50% Milestone)",
-          quantity: 1,
-          unit_price: 26000,
-        },
-      ],
-      notes: "Milestone 1 cleared via wire transfer.",
-      created_at: now,
-    },
-    {
-      id: "demo_inv_2",
-      invoice_number: "INV-2026-102",
-      client_id: "demo_cli_2",
-      project_id: "demo_proj_2",
-      amount: 4200,
-      currency: "GBP",
-      status: "Sent",
-      issue_date: addDaysISO(-5),
-      due_date: addDaysISO(10),
-      paid_date: "",
-      payment_terms: "Net 15",
-      tax_rate: 0,
-      line_items: [
-        {
-          id: "li_2",
-          description: "Technical SEO Audit & Booking Funnel Optimization",
-          quantity: 1,
-          unit_price: 4200,
-        },
-      ],
-      notes: "Monthly retainer billing.",
-      created_at: now,
-    },
-    {
-      id: "demo_inv_3",
-      invoice_number: "INV-2026-103",
-      client_id: "demo_cli_3",
-      project_id: "demo_proj_3",
-      amount: 925000,
-      currency: "PKR",
-      status: "Overdue",
-      issue_date: addDaysISO(-22),
-      due_date: addDaysISO(-7),
-      paid_date: "",
-      payment_terms: "Net 15",
-      tax_rate: 0,
-      line_items: [
-        {
-          id: "li_3",
-          description: "POS Terminal Build & Branch Sync Kickoff (50% Deposit)",
-          quantity: 1,
-          unit_price: 925000,
-        },
-      ],
-      notes: "Follow up with finance department for IBFT clearance.",
-      created_at: now,
-    },
-  ];
-
-  const sampleInteractions: ClientInteraction[] = [
-    {
-      id: "demo_int_1",
-      client_id: "demo_cli_1",
-      deal_id: "demo_deal_1",
-      type: "Meeting",
-      summary: "Reviewed Phase 2 fleet dispatch wireframes and API latency targets with Tariq.",
-      outcome: "Approved architecture; requested SOW by Friday.",
-      actor_name: actorName,
-      date: addDaysISO(-1),
-      created_at: now,
-    },
-    {
-      id: "demo_int_2",
-      client_id: "demo_cli_4",
-      deal_id: "demo_deal_2",
-      type: "Proposal",
-      summary: "Sent itemized Next.js + CRM integration proposal ($14,500 USD).",
-      outcome: "Prototype walkthrough scheduled.",
-      actor_name: actorName,
-      date: addDaysISO(-2),
-      created_at: now,
-    },
-  ];
-
-  const sampleLogs: TimeLog[] = [
-    {
-      id: "demo_tl_1",
-      employee_id: leadId ?? "emp_demo",
-      project_id: "demo_proj_1",
-      date: todayISO(),
-      clock_in: "09:30",
-      clock_out: "17:30",
-      hours: 8,
-      billable: true,
-      description: "Warehouse stock transfer endpoints & role-based permissions",
-      status: "Approved",
-      created_at: now,
-    },
-    {
-      id: "demo_tl_2",
-      employee_id: leadId ?? "emp_demo",
-      project_id: "demo_proj_2",
-      date: addDaysISO(-1),
-      clock_in: "10:00",
-      clock_out: "16:30",
-      hours: 6.5,
-      billable: true,
-      description: "Core Web Vitals audit and structured JSON-LD rollout",
-      status: "Logged",
-      created_at: now,
-    },
-  ];
-
-  const sampleExpenses: Expense[] = [
-    {
-      id: "demo_exp_1",
-      title: "Cloud Infrastructure (Vercel, Firebase & AWS)",
-      category: "Software & Cloud",
-      amount: 420,
-      currency: "USD",
-      date: addDaysISO(-4),
-      paid_by: "Company Card",
-      recurring: true,
-      notes: "Production hosting & staging environments",
-      created_at: now,
-    },
-    {
-      id: "demo_exp_2",
-      title: "Office Lease & Fiber Internet",
-      category: "Office Rent & Utilities",
-      amount: 185000,
-      currency: "PKR",
-      date: addDaysISO(-10),
-      paid_by: actorName,
-      recurring: true,
-      notes: "Monthly studio operations",
-      created_at: now,
-    },
-  ];
-
-  const sampleInvestments: Investment[] = [
-    {
-      id: "demo_invst_1",
-      title: "Operating Reserve & Studio Expansion Capital",
-      investment_type: "Founder Capital",
-      investor_name: actorName,
-      amount: 15000,
-      currency: "USD",
-      date: addDaysISO(-45),
-      notes: "Working capital reserve for enterprise delivery",
-      created_at: now,
-    },
-  ];
-
-  const sampleEvents: OfficeEvent[] = [
-    {
-      id: "demo_evt_1",
-      title: "Northstar Phase 2 SOW Sign-Off Call",
-      category: "Client Meeting",
-      date: addDaysISO(2),
-      time: "14:00",
-      location: "Google Meet",
-      notes: "Confirm final milestone schedule and billing terms.",
-      created_by: actorName,
-      created_at: now,
-    },
-    {
-      id: "demo_evt_2",
-      title: "Oakridge Production Launch Window",
-      category: "Project Milestone",
-      date: addDaysISO(6),
-      time: "11:00",
-      location: "Engineering War Room",
-      notes: "DNS cutover and post-launch Lighthouse verification.",
-      created_by: actorName,
-      created_at: now,
-    },
-  ];
-
-  const sampleAssets: OfficeAsset[] = [
-    {
-      id: "demo_ast_1",
-      kind: "Asset",
-      name: "MacBook Pro 14\" M3 Pro",
-      category: "Workstation",
-      serial_or_url: "SLV-MBP-001",
-      assigned_to: actorName,
-      location: "Main Studio",
-      condition: "New",
-      value: 2100,
-      currency: "USD",
-      purchase_date: addDaysISO(-60),
-      notes: "Primary engineering workstation",
-      created_at: now,
-    },
-    {
-      id: "demo_ast_2",
-      kind: "Resource",
-      name: "Solvane Sales Capability Deck & Brand Kit",
-      category: "Sales Collateral",
-      serial_or_url: "https://solvanetech.com/deck",
-      assigned_to: "Shared Office",
-      location: "Cloud Drive",
-      condition: "New",
-      value: 0,
-      currency: "USD",
-      purchase_date: todayISO(),
-      notes: "Client pitch deck, case studies, and proposal templates",
-      created_at: now,
-    },
-  ];
-
-  const sampleNotes: ImportantNote[] = [
-    {
-      id: "demo_note_1",
-      title: "Q4 Enterprise Pricing & Retainer Floors",
-      category: "Executive",
-      pinned: true,
-      content:
-        "Minimum retainer engagement: $2,500/mo USD or GBP 2,000/mo.\nCustom ERP discovery workshops billed upfront before architecture lock.",
-      author_name: actorName,
-      updated_at: now,
-      created_at: now,
-    },
-  ];
-
-  const ops: Array<{ key: CollectionKey; items: Array<{ id: string }> }> = [
-    { key: "clients", items: sampleClients },
-    { key: "deals", items: sampleDeals },
-    { key: "projects", items: sampleProjects },
-    { key: "tasks", items: sampleTasks },
-    { key: "invoices", items: sampleInvoices },
-    { key: "interactions", items: sampleInteractions },
-    { key: "timeLogs", items: sampleLogs },
-    { key: "expenses", items: sampleExpenses },
-    { key: "investments", items: sampleInvestments },
-    { key: "events", items: sampleEvents },
-    { key: "assets", items: sampleAssets },
-    { key: "notes", items: sampleNotes },
-  ];
-
-  for (const group of ops) {
-    for (const item of group.items) {
-      await createEntity(group.key, item, mode);
-    }
-  }
-
-  await createEntity(
-    "activities",
-    {
-      id: makeId("act"),
-      entity_type: "workspace",
-      entity_id: "demo",
-      actor_name: actorName,
-      action: "seeded",
-      summary: "Loaded sample B2B demo dataset for client showcase",
-      created_at: now,
-    },
-    mode
-  );
 }
 
 export function makeId(prefix: string): string {

@@ -755,7 +755,7 @@ export function ProjectsView() {
             <input
               required
               className={inputCls}
-              placeholder="e.g., Northstar Warehouse Inventory Portal"
+              placeholder="e.g., Customer Portal Redesign"
               value={form.name}
               onChange={(e) => setForm({ ...form, name: e.target.value })}
             />

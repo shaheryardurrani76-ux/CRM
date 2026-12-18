@@ -21,7 +21,6 @@ import {
   RefreshCw,
   Search,
   ShieldAlert,
-  Sparkles,
   StickyNote,
   Sun,
   Trash2,
@@ -259,7 +258,6 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
     refresh,
     logout,
     purgeWorkspace,
-    seedDemoData,
   } = useCrm();
 
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -267,7 +265,6 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [confirmPurgeOpen, setConfirmPurgeOpen] = useState(false);
   const [purging, setPurging] = useState(false);
-  const [seeding, setSeeding] = useState(false);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -585,12 +582,12 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
       {/* Global Command Palette */}
       <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
 
-      {/* Workspace Sync & Demo Data Modal */}
+      {/* Workspace Sync & Data Controls Modal */}
       <Modal
         open={syncModalOpen}
         onClose={() => setSyncModalOpen(false)}
-        title="Workspace Sync & Demo Controls"
-        subtitle="Manage cloud synchronization and presentation sample data"
+        title="Workspace Sync & Data Controls"
+        subtitle="Manage cloud synchronization and workspace records"
       >
         <div className="space-y-4 text-xs text-[var(--text-secondary)]">
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-4 space-y-1.5">
@@ -610,34 +607,6 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
           {syncError && (
             <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-amber-500">
               Sync note: <span className="font-mono">{syncError}</span>
-            </div>
-          )}
-
-          {isAdmin && (
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-4 space-y-3">
-              <div>
-                <p className="font-semibold text-[var(--text-primary)]">
-                  Client Pitch / Demo Mode
-                </p>
-                <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
-                  Populate realistic B2B clients, deals, projects, and invoices for live
-                  walkthroughs without modifying team logins.
-                </p>
-              </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={seeding}
-                onClick={async () => {
-                  setSeeding(true);
-                  await seedDemoData();
-                  setSeeding(false);
-                  setSyncModalOpen(false);
-                }}
-              >
-                <Sparkles className="h-3.5 w-3.5 text-[#4f46e5]" />
-                {seeding ? "Loading Sample Data..." : "Load Sample B2B Demo Data"}
-              </Button>
             </div>
           )}
 
@@ -673,7 +642,7 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
         open={confirmPurgeOpen}
         onClose={() => setConfirmPurgeOpen(false)}
         title="Reset Workspace Data?"
-        message="This will permanently remove all clients, deals, projects, tasks, invoices, expenses, and logs from the workspace. This action cannot be undone."
+        message="This will permanently remove all clients, deals, projects, tasks, invoices, expenses, and logs from the workspace while keeping team login accounts intact. This action cannot be undone."
         confirmLabel="Yes, Reset Workspace"
         loading={purging}
         onConfirm={async () => {
